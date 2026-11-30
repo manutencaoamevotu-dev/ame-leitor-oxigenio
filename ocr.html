@@ -711,13 +711,88 @@ function extractDate(text){
   return '';
 }
 
-function extractBarcode(text){
 
-  const match=String(text).match(
-    /2455[\s.-]?\d{6,}/i
-  );
+const OFFICIAL_PRODUCTS = [
+  {code:'2455/40000197', description:'Cilindro T - 10 m³'},
+  {code:'2455/40000563', description:'Cilindro G'},
+  {code:'2455/40000618', description:'WhiteMed'},
+  {code:'2455/40004045', description:'Cilindro PP - 2 m³'},
+  {code:'2455/40004033', description:'Cilindro PP - 1 m³'}
+];
 
-  return match ? digits(match[0]) : '';
+function levenshtein(a, b) {
+  const row = Array.from({length:b.length + 1}, (_,i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let previous = row[0];
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const saved = row[j];
+      row[j] = Math.min(
+        row[j] + 1,
+        row[j-1] + 1,
+        previous + (a[i-1] === b[j-1] ? 0 : 1)
+      );
+      previous = saved;
+    }
+  }
+  return row[b.length];
+}
+
+function correctNumericLine(value) {
+  return normalize(value)
+    .replace(/[OQD]/g, '0')
+    .replace(/[IL|]/g, '1')
+    .replace(/S/g, '5')
+    .replace(/B/g, '8')
+    .replace(/Z/g, '2');
+}
+
+function identifyOfficialProduct(text) {
+  const lines = String(text || '').split(/\n/);
+  const candidates = new Set();
+
+  for (const line of lines) {
+    const corrected = correctNumericLine(line);
+    const compact = corrected.replace(/[^A-Z0-9]/g, '');
+    const start = compact.indexOf('2455');
+    if (start < 0) continue;
+
+    const tail = compact.slice(start);
+    for (let length = 11; length <= 13; length++) {
+      const candidate = tail.slice(0, length);
+      if (/^2455\d+$/.test(candidate)) candidates.add(candidate);
+    }
+  }
+
+  let best = null;
+  let bestDistance = Infinity;
+  let tied = false;
+
+  for (const candidate of candidates) {
+    for (const official of OFFICIAL_PRODUCTS) {
+      const expected = digits(official.code);
+      const distance = levenshtein(candidate, expected);
+
+      if (distance < bestDistance) {
+        best = official;
+        bestDistance = distance;
+        tied = false;
+      } else if (distance === bestDistance && best && best.code !== official.code) {
+        tied = true;
+      }
+    }
+  }
+
+  // Só corrige um único caractere se houver um único produto mais próximo.
+  if (!best || bestDistance > 1 || tied) return null;
+  return best;
+}
+
+function findRegisteredProduct(official) {
+  if (!official) return null;
+  return products.find(product =>
+    digits(product.code) === digits(official.code)
+  ) || null;
 }
 
 function extractLot(text){
@@ -744,56 +819,21 @@ function extractLot(text){
   return '';
 }
 
-function findProduct(text,barcode){
 
-  const textNumbers=digits(text);
-  const barcodeNumbers=digits(barcode);
-
-  const matches=products.filter(product=>{
-
-    const code=String(product.code || '').trim();
-    const codeNumbers=digits(code);
-
-    if(
-      codeNumbers.length>=5 &&
-      textNumbers.includes(codeNumbers)
-    ){
-      return true;
-    }
-
-    if(
-      code &&
-      !/^\d+$/.test(code) &&
-      normalize(text).includes(normalize(code))
-    ){
-      return true;
-    }
-
-    if(
-      barcodeNumbers.length>=10 &&
-      codeNumbers.length>=5 &&
-      barcodeNumbers.includes(codeNumbers)
-    ){
-      return true;
-    }
-
-    return false;
-  });
-
-  return matches.length===1 ? matches[0] : null;
-}
-
-function interpret(text){
-
-  const barcode=extractBarcode(text);
-  const product=findProduct(text,barcode);
+function interpret(text) {
+  const official = identifyOfficialProduct(text);
+  const registered = findRegisteredProduct(official);
 
   return {
-    productCode:product ? String(product.code) : '',
-    productDescription:product ? String(product.description || '') : '',
-    productBarcode:barcode,
-    lot:extractLot(text),
-    labelDate:extractDate(text)
+    // O campo productCode precisa corresponder ao código do select do recebimento.
+    productCode: registered ? String(registered.code) : '',
+    productDescription: registered
+      ? String(registered.description || '')
+      : (official ? official.description : ''),
+    // O código impresso do fornecedor fica separado do código interno do produto.
+    productBarcode: official ? official.code : '',
+    lot: extractLot(text),
+    labelDate: extractDate(text)
   };
 }
 
@@ -855,114 +895,193 @@ function sendResult(data,text,confidence){
   }
 }
 
-async function scanFrame(force){
 
-  if(processing || !stream || !scanning) return;
+function cropScanArea(source) {
+  // Recorta a região indicada pela moldura verde da câmera.
+  const x = Math.round(source.width * 0.06);
+  const y = Math.round(source.height * 0.25);
+  const w = Math.round(source.width * 0.88);
+  const h = Math.round(source.height * 0.45);
 
-  processing=true;
+  const crop = document.createElement('canvas');
+  crop.width = w;
+  crop.height = h;
+  crop.getContext('2d').drawImage(source, x, y, w, h, 0, 0, w, h);
+  return crop;
+}
 
-  try{
+function prepareOcrImage(source, binary) {
+  const scale = 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = source.width * scale;
+  canvas.height = source.height * scale;
 
-    const engine=await getWorker();
+  const ctx = canvas.getContext('2d', {willReadFrequently:true});
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
 
-    setStatus('Analisando a etiqueta ao vivo...');
+  const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const pixels = image.data;
+  const histogram = new Array(256).fill(0);
+  const grayValues = [];
 
-    let best=null;
-
-    for(const angle of [0,90]){
-
-      const canvas=makeCanvas(angle);
-
-      if(!canvas) continue;
-
-      const result=await engine.recognize(canvas);
-
-      const text=String(
-        result && result.data && result.data.text || ''
-      ).trim();
-
-      const confidence=Number(
-        result && result.data && result.data.confidence || 0
-      );
-
-      if(
-        text &&
-        (!best || confidence>best.confidence)
-      ){
-        best={
-          text:text,
-          confidence:confidence,
-          angle:angle
-        };
-      }
-
-      canvas.width=1;
-      canvas.height=1;
-
-      if(best && extractBarcode(best.text)){
-        break;
-      }
-    }
-
-    if(!best || !best.text || best.confidence<20){
-      setStatus('Procurando etiqueta... aproxime e mantenha a câmera firme.');
-      lastCandidate='';
-      candidateCount=0;
-      return;
-    }
-
-    const data=interpret(best.text);
-
-    const hasUsefulData=!!(
-      data.productBarcode ||
-      data.lot ||
-      data.labelDate
+  for (let i = 0; i < pixels.length; i += 4) {
+    const gray = Math.round(
+      pixels[i] * 0.299 + pixels[i+1] * 0.587 + pixels[i+2] * 0.114
     );
+    grayValues.push(gray);
+    histogram[gray]++;
+  }
 
-    if(!hasUsefulData){
-      setStatus('Texto localizado. Procurando código, lote ou data...');
-      lastCandidate='';
-      candidateCount=0;
+  let threshold = 145;
+  if (binary) {
+    const total = grayValues.length;
+    let sum = 0;
+    for (let i = 0; i < 256; i++) sum += i * histogram[i];
+
+    let backgroundWeight = 0;
+    let backgroundSum = 0;
+    let maxVariance = 0;
+
+    for (let i = 0; i < 256; i++) {
+      backgroundWeight += histogram[i];
+      if (!backgroundWeight) continue;
+
+      const foregroundWeight = total - backgroundWeight;
+      if (!foregroundWeight) break;
+
+      backgroundSum += i * histogram[i];
+      const meanBackground = backgroundSum / backgroundWeight;
+      const meanForeground = (sum - backgroundSum) / foregroundWeight;
+      const variance = backgroundWeight * foregroundWeight *
+        Math.pow(meanBackground - meanForeground, 2);
+
+      if (variance > maxVariance) {
+        maxVariance = variance;
+        threshold = i;
+      }
+    }
+  }
+
+  for (let i = 0; i < pixels.length; i += 4) {
+    let gray = grayValues[i/4];
+
+    if (binary) {
+      gray = gray > threshold ? 255 : 0;
+    } else {
+      gray = Math.max(0, Math.min(255, (gray - 128) * 1.4 + 128));
+    }
+
+    pixels[i] = pixels[i+1] = pixels[i+2] = gray;
+  }
+
+  ctx.putImageData(image, 0, 0);
+  return canvas;
+}
+
+async function recognizePass(engine, image, numericOnly) {
+  await engine.setParameters({
+    tessedit_pageseg_mode: numericOnly ? '6' : '11',
+    tessedit_char_whitelist: numericOnly ? '0123456789/.' : '',
+    preserve_interword_spaces: '1',
+    user_defined_dpi: '300'
+  });
+
+  const result = await engine.recognize(image);
+
+  return {
+    text: String(result && result.data && result.data.text || '').trim(),
+    confidence: Number(result && result.data && result.data.confidence || 0)
+  };
+}
+
+async function scanFrame(force) {
+  if (processing || !stream || !scanning) return;
+
+  processing = true;
+
+  try {
+    const engine = await getWorker();
+    setStatus('Analisando etiqueta: leitura geral e numérica...');
+
+    const fullFrame = makeCanvas(0);
+    if (!fullFrame) return;
+
+    const crop = cropScanArea(fullFrame);
+
+    // Passagem 1: reconhece palavras, lote e datas.
+    const general = await recognizePass(engine, crop, false);
+    let combinedText = general.text;
+    let confidence = general.confidence;
+    let data = interpret(combinedText);
+
+    // Passagem 2: amplia e prioriza os dígitos e a barra do código.
+    if (!data.productBarcode) {
+      const enhanced = prepareOcrImage(crop, false);
+      const numeric = await recognizePass(engine, enhanced, true);
+      combinedText += '\n' + numeric.text;
+      confidence = Math.max(confidence, numeric.confidence);
+      data = interpret(combinedText);
+      enhanced.width = enhanced.height = 1;
+    }
+
+    // Passagem 3: aumenta contraste por limiarização adaptada à imagem.
+    if (!data.productBarcode) {
+      const binary = prepareOcrImage(crop, true);
+      const numericBinary = await recognizePass(engine, binary, true);
+      combinedText += '\n' + numericBinary.text;
+      confidence = Math.max(confidence, numericBinary.confidence);
+      data = interpret(combinedText);
+      binary.width = binary.height = 1;
+    }
+
+    fullFrame.width = fullFrame.height = 1;
+    crop.width = crop.height = 1;
+
+    if (!combinedText.trim()) {
+      setStatus('Procurando etiqueta... aproxime e mantenha a câmera firme.');
+      lastCandidate = '';
+      candidateCount = 0;
       return;
     }
 
-    displayResult(data,best.text);
+    displayResult(data, combinedText);
 
-    const key=[
-      data.productBarcode,
-      data.lot,
-      data.labelDate
-    ].join('|');
+    const hasUsefulData = !!(data.productBarcode || data.lot || data.labelDate);
 
-    if(key===lastCandidate){
-      candidateCount++;
-    }else{
-      lastCandidate=key;
-      candidateCount=1;
+    if (!hasUsefulData) {
+      setStatus('Texto localizado. Procurando código, lote ou data...');
+      lastCandidate = '';
+      candidateCount = 0;
+      return;
+    }
+
+    const key = [data.productCode, data.productBarcode, data.lot, data.labelDate].join('|');
+
+    if (key === lastCandidate) candidateCount++;
+    else {
+      lastCandidate = key;
+      candidateCount = 1;
     }
 
     setStatus(
-      'Etiqueta localizada. Confirmando leitura... '+
-      candidateCount+'/2'
+      (data.productBarcode
+        ? 'Código do produto reconhecido.'
+        : 'Leitura parcial: código do produto ainda não confirmado.') +
+      ' Confirmação ' + candidateCount + '/2.'
     );
 
-    if(force || candidateCount>=2){
-
-      sendResult(data,best.text,best.confidence);
-
-      if(lastPayload){
-        $('readButton').disabled=false;
-        $('readButton').textContent='Ler novamente';
-      }
+    // Não envia automaticamente leitura parcial sem código reconhecido.
+    if (data.productBarcode && (force || candidateCount >= 2)) {
+      sendResult(data, combinedText, confidence);
+      $('readButton').textContent = 'Ler novamente';
     }
 
-  }catch(error){
-
-    setStatus('Erro no OCR: '+error.message);
-
-  }finally{
-
-    processing=false;
+  } catch (error) {
+    setStatus('Erro no OCR: ' + error.message);
+  } finally {
+    processing = false;
   }
 }
 
