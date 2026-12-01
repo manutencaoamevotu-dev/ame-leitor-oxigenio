@@ -694,21 +694,17 @@ function validDate(d,m,y){
 }
 
 function extractDate(text){
-
-  const regex=/\b(\d{1,2})[\/.\-](\d{1,2})[\/.\-](20\d{2})\b/g;
-
+  // Aceita datas mesmo quando o OCR separa "Criado em" do valor.
+  const source=normalize(text).replace(/[|]/g,'1');
+  const regex=/(\d{1,2})\s*[\/.\- ]\s*(\d{1,2})\s*[\/.\- ]\s*(20\d{2})/g;
   let match;
 
-  while((match=regex.exec(text))!==null){
-
+  while((match=regex.exec(source))!==null){
     if(validDate(match[1],match[2],match[3])){
-
       return String(match[1]).padStart(2,'0')+'/'+
-        String(match[2]).padStart(2,'0')+'/'+
-        match[3];
+        String(match[2]).padStart(2,'0')+'/'+match[3];
     }
   }
-
   return '';
 }
 
@@ -797,26 +793,27 @@ function findRegisteredProduct(official) {
 }
 
 function extractLot(text){
+  const source=normalize(text)
+    .replace(/[|]/g,'1')
+    .replace(/[Oo]/g,'0');
 
-  const lines=String(text).split(/\n/);
-
-  for(const line of lines){
-
-    const normalized=normalize(line);
-
-    if(!/\b(LOTE|LOT|BATCH)\b/.test(normalized)){
-      continue;
-    }
-
-    const match=normalized.match(
-      /\b(?:LOTE|LOT|BATCH)\b\s*[:#\-]?\s*([A-Z0-9][A-Z0-9./_-]{2,})/
-    );
-
-    if(match){
-      return match[1].replace(/[.,;:]+$/,'');
-    }
+  // Primeiro tenta localizar o número próximo ao rótulo LOTE,
+  // mesmo que o OCR tenha quebrado a informação em linhas diferentes.
+  const labeled=source.match(/\b(?:LOTE|LOT|BATCH)\b[\s:#=._-]{0,24}([0-9][0-9\s./_-]{7,16})/);
+  if(labeled){
+    const value=labeled[1].replace(/\D/g,'');
+    if(value.length>=8 && value.length<=12 && !value.startsWith('2455')) return value;
   }
 
+  // Alternativa: número isolado típico de lote, excluindo código do produto e datas.
+  const tokens=source.match(/\b\d[\d\s./_-]{7,15}\d\b/g) || [];
+  for(const token of tokens){
+    const value=token.replace(/\D/g,'');
+    if(value.length<9 || value.length>11) continue;
+    if(value.startsWith('2455')) continue;
+    if(/^20\d{6}$/.test(value)) continue;
+    return value;
+  }
   return '';
 }
 
@@ -1041,7 +1038,7 @@ async function scanFrame(force) {
     let data = interpret(combinedText);
 
     // Passagem 2: amplia e prioriza os dígitos e a barra do código.
-    if (!data.productBarcode) {
+    if (!data.productBarcode || !data.lot || !data.labelDate) {
       const enhanced = prepareOcrImage(crop, false);
       const numeric = await recognizePass(engine, enhanced, true);
       combinedText += '\n' + numeric.text;
@@ -1050,8 +1047,8 @@ async function scanFrame(force) {
       enhanced.width = enhanced.height = 1;
     }
 
-    // Passagem 3: aumenta contraste por limiarização adaptada à imagem.
-    if (!data.productBarcode) {
+    // Passagem 3: tenta recuperar números apagados ou pouco contrastados.
+    if (!data.productBarcode || !data.lot || !data.labelDate) {
       const binary = prepareOcrImage(crop, true);
       const numericBinary = await recognizePass(engine, binary, true);
       combinedText += '\n' + numericBinary.text;
@@ -1064,7 +1061,7 @@ async function scanFrame(force) {
     crop.width = crop.height = 1;
 
     if (!combinedText.trim()) {
-      setStatus('Procurando etiqueta... aproxime e mantenha a câmera firme.');
+      setStatus('Procurando a etiqueta inteira. Aproxime para preencher melhor a moldura.');
       lastCandidate = '';
       candidateCount = 0;
       return;
@@ -1092,7 +1089,7 @@ async function scanFrame(force) {
     setStatus(
       data.productBarcode && data.lot
         ? 'Etiqueta identificada. Confirmando estabilidade da leitura... ' + candidateCount + '/2.'
-        : 'Mantenha a etiqueta inteira dentro da moldura. Procurando código e lote...'
+        : 'Mantenha a etiqueta inteira dentro da moldura; aproxime para melhorar a leitura dos números.'
     );
 
     // Captura uma única imagem quando código e lote aparecem em dois quadros seguidos.
