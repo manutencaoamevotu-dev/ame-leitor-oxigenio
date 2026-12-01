@@ -299,8 +299,7 @@ button:disabled{
     <div class="camera-placeholder" id="placeholder">
       <div class="camera-icon">📷</div>
       <strong>Câmera de leitura</strong>
-      <span>Ative a câmera para iniciar a identificação automática da etiqueta.</span>
-      <button class="primary" id="startButton">Iniciar câmera</button>
+      <span>Toque em “Iniciar leitura” abaixo e mantenha a etiqueta dentro da moldura verde.</span>
     </div>
 
     <div class="scan-area" id="scanArea" hidden>
@@ -326,19 +325,11 @@ button:disabled{
     <div class="buttons">
 
       <button class="primary" id="startControl">
-        📷 Iniciar câmera
-      </button>
-
-      <button class="secondary" id="stopButton" disabled>
-        Parar câmera
+        📷 Iniciar leitura
       </button>
 
       <button class="secondary" id="torchButton" disabled>
-        🔦 Lanterna
-      </button>
-
-      <button class="secondary" id="readButton" disabled>
-        Ler agora
+        🔦 Ligar lanterna
       </button>
 
     </div>
@@ -494,7 +485,6 @@ async function startCamera(){
     return;
   }
 
-  $('startButton').disabled = true;
   $('startControl').disabled = true;
 
   setStatus('Solicitando acesso à câmera...');
@@ -528,9 +518,7 @@ async function startCamera(){
     scanArea.hidden = false;
     scanInstruction.hidden = false;
 
-    $('stopButton').disabled = false;
     $('torchButton').disabled = false;
-    $('readButton').disabled = false;
 
     setLive('CÂMERA ATIVA',true);
     setStatus('Câmera ativa. Posicione a etiqueta na moldura.');
@@ -564,7 +552,6 @@ async function startCamera(){
     setLive('SEM CÂMERA',false);
 
   }finally{
-    $('startButton').disabled = false;
     $('startControl').disabled = false;
   }
 }
@@ -1159,28 +1146,10 @@ function sendManualCode(){
   );
 }
 
-$('startButton').addEventListener('click',startCamera);
 $('startControl').addEventListener('click',startCamera);
 
-$('stopButton').addEventListener('click',stopCamera);
 
 $('torchButton').addEventListener('click',toggleTorch);
-
-$('readButton').addEventListener('click',async()=>{
-
-  if(!stream) return;
-
-  if(!scanEnabled){
-    scanEnabled=true;
-    lastCandidate='';
-    candidateCount=0;
-    $('readButton').textContent='Ler agora';
-    scheduleScan(100);
-    return;
-  }
-
-  await scanFrame(true);
-});
 
 $('sendManual').addEventListener('click',sendManualCode);
 
@@ -1222,7 +1191,6 @@ if(!target || !returnOrigin){
     'Abra este leitor pelo botão Fotografar etiqueta da tela de recebimento.'
   );
 
-  $('startButton').disabled=true;
   $('startControl').disabled=true;
 
 }else if(!window.opener){
